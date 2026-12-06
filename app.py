@@ -21,28 +21,10 @@ from pyrogram.types import Message
 nest_asyncio.apply()
 
 
-# 2. Bot Config (Token တွေကို code ထဲမှာ တိုက်ရိုက်မရေးတော့ပါ)
-def get_secret(name: str) -> str:
-    """Environment variable ကနေ ဖတ်မယ်၊ မရှိရင် Colab Secrets ကနေ ဖတ်မယ်"""
-    value = os.environ.get(name)
-    if value:
-        return value
-    try:
-        from google.colab import userdata
-        value = userdata.get(name)
-        if value:
-            return value
-    except Exception:
-        pass
-    raise RuntimeError(
-        f"{name} မတွေ့ပါ။ Colab ရဲ့ Secrets (🔑) ထဲမှာ {name} ကို ထည့်ပေးပါ "
-        f"(သို့မဟုတ် os.environ['{name}'] သတ်မှတ်ပါ)။"
-    )
-
-
-API_ID = int(get_secret("39266853"))
-API_HASH = get_secret("5ce25081895cf0d95f08382e8a8a1ebc")
-BOT_TOKEN = get_secret("8462550170:AAEiJ998ntQNvUBTqfin82msFOrnveADyj8")
+# 2. Bot Config
+API_ID = 39266853
+API_HASH = "5ce25081895cf0d95f08382e8a8a1ebc"
+BOT_TOKEN = "8462550170:AAEiJ998ntQNvUBTqfin82msFOrnveADyj8"
 
 UPDATE_EVERY = 5  # Progress message ကို စက္ကန့်ဘယ်လောက်တစ်ခါ update လုပ်မလဲ
 
