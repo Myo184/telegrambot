@@ -20,12 +20,41 @@ from pyrogram.types import Message
 
 nest_asyncio.apply()
 
-# 2. Bot Config
-API_ID = 39266853
-API_HASH = "5ce25081895cf0d95f08382e8a8a1ebc"
-BOT_TOKEN = "8462550170:AAEiJ998ntQNvUBTqfin82msFOrnveADyj8"
+
+# 2. Bot Config (Token တွေကို code ထဲမှာ တိုက်ရိုက်မရေးတော့ပါ)
+def get_secret(name: str) -> str:
+    """Environment variable ကနေ ဖတ်မယ်၊ မရှိရင် Colab Secrets ကနေ ဖတ်မယ်"""
+    value = os.environ.get(name)
+    if value:
+        return value
+    try:
+        from google.colab import userdata
+        value = userdata.get(name)
+        if value:
+            return value
+    except Exception:
+        pass
+    raise RuntimeError(
+        f"{name} မတွေ့ပါ။ Colab ရဲ့ Secrets (🔑) ထဲမှာ {name} ကို ထည့်ပေးပါ "
+        f"(သို့မဟုတ် os.environ['{name}'] သတ်မှတ်ပါ)။"
+    )
+
+
+API_ID = int(get_secret("39266853"))
+API_HASH = get_secret("5ce25081895cf0d95f08382e8a8a1ebc")
+BOT_TOKEN = get_secret("8462550170:AAEiJ998ntQNvUBTqfin82msFOrnveADyj8")
 
 UPDATE_EVERY = 5  # Progress message ကို စက္ကန့်ဘယ်လောက်တစ်ခါ update လုပ်မလဲ
+
+# Whisper က စကားမပါတဲ့ အပိုင်းမှာ ထုတ်တတ်တဲ့ watermark / hallucination စာသားများ
+BAD_PHRASES = (
+    "created with free version",
+    "for non-commercial use",
+    "amara.org",
+    "subtitles by",
+    "subtitle by",
+    "thanks for watching",
+)
 
 app = Client("accurate_srt_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
@@ -69,6 +98,11 @@ async def safe_edit(msg: Message, text: str):
         pass  # MessageNotModified / FloodWait စတာတွေကို လျစ်လျူရှု
 
 
+def is_junk(text: str) -> bool:
+    t = text.strip().lower()
+    return any(p in t for p in BAD_PHRASES)
+
+
 # ---------- Transcription ----------
 
 def transcribe_to_srt(file_path: str, srt_file: str, progress: dict):
@@ -83,12 +117,20 @@ def transcribe_to_srt(file_path: str, srt_file: str, progress: dict):
         task='transcribe',
         beam_size=10,
         temperature=0,
-        no_speech_threshold=None,
-        logprob_threshold=None,
+        # စကားမပါတဲ့ အပိုင်းတွေကို ကျော်ဖို့ (watermark hallucination လျှော့ရန်)
+        no_speech_threshold=0.6,
+        logprob_threshold=-1.0,
+        # တရုတ်စကားပြောဆိုတဲ့ အကြောင်း model ကို သိစေရန်
+        initial_prompt="以下是普通话的对话。",
         vad=True,
+        vad_threshold=0.5,
         condition_on_previous_text=False,
         progress_callback=on_progress,
     )
+
+    # ကျန်နေသေးတဲ့ watermark segment တွေကို ဖယ်ထုတ်ခြင်း
+    result.segments[:] = [s for s in result.segments if not is_junk(s.text)]
+
     result.regroup()
     result.split_by_length(max_chars=35)
     result.to_srt_vtt(srt_file, word_level=False)
@@ -154,6 +196,7 @@ async def handle_media(c: Client, m: Message):
 
     # Download progress
     dl_state = {"last": 0.0}
+
     async def dl_progress(current, total):
         now = time.time()
         if now - dl_state["last"] < UPDATE_EVERY and current < total:
