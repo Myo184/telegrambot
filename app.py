@@ -21,9 +21,9 @@ from pyrogram.types import Message
 nest_asyncio.apply()
 
 # 2. Bot Config
-API_ID = 39266853            # ကိုယ့် API_ID (ဂဏန်း) ထည့်ပါ
-API_HASH = "A5ce25081895cf0d95f08382e8a8a1ebc"       # ကိုယ့် API_HASH ထည့်ပါ
-BOT_TOKEN = "8462550170:AAEiJ998ntQNvUBTqfin82msFOrnveADyj8"     # ကိုယ့် Bot Token ထည့်ပါ
+API_ID = 39266853
+API_HASH = "5ce25081895cf0d95f08382e8a8a1ebc"
+BOT_TOKEN = "8462550170:AAEiJ998ntQNvUBTqfin82msFOrnveADyj8"
 
 UPDATE_EVERY = 5  # Progress message ကို စက္ကန့်ဘယ်လောက်တစ်ခါ update လုပ်မလဲ
 
