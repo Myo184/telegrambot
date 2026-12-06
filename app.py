@@ -21,9 +21,11 @@ from pyrogram.types import Message
 nest_asyncio.apply()
 
 # 2. Bot Config
-API_ID = 39266853           # ကိုယ့် API_ID (ဂဏန်း) ထည့်ပါ
-API_HASH = "5ce25081895cf0d95f08382e8a8a1ebc"       # ကိုယ့် API_HASH ထည့်ပါ
+API_ID = 39266853            # ကိုယ့် API_ID (ဂဏန်း) ထည့်ပါ
+API_HASH = "A5ce25081895cf0d95f08382e8a8a1ebc"       # ကိုယ့် API_HASH ထည့်ပါ
 BOT_TOKEN = "8462550170:AAEiJ998ntQNvUBTqfin82msFOrnveADyj8"     # ကိုယ့် Bot Token ထည့်ပါ
+
+UPDATE_EVERY = 5  # Progress message ကို စက္ကန့်ဘယ်လောက်တစ်ခါ update လုပ်မလဲ
 
 app = Client("accurate_srt_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
@@ -33,20 +35,48 @@ model = stable_whisper.load_model('large-v3', device='cuda')
 print("✅ AI Model Ready ဖြစ်သွားပါပြီ။")
 
 
-# ပို့လိုက်တဲ့ ဖိုင်အမည်အတိုင်း SRT အမည်ပေးခြင်း
+# ---------- Helper များ ----------
+
 def get_srt_name(m: Message) -> str:
+    """ပို့လိုက်တဲ့ ဖိုင်အမည်အတိုင်း SRT အမည်ပေးခြင်း"""
     media = m.video or m.audio or m.document or m.voice
     name = getattr(media, "file_name", None)
     if not name:
         name = f"voice_{m.id}"
     base = os.path.splitext(name)[0]
-    # ဖိုင်အမည်ထဲက မသုံးနိုင်တဲ့ စာလုံးတွေကို ဖယ်ခြင်း
     base = re.sub(r'[\\/:*?"<>|]', "_", base).strip() or f"file_{m.id}"
     return base + ".srt"
 
 
-# Transcription ပိုင်း (အမြင့်ဆုံး Precision စနစ်)
-def transcribe_to_srt(file_path: str, srt_file: str):
+def fmt_time(sec: float) -> str:
+    """စက္ကန့်ကို 00:00 / 0:00:00 ပုံစံပြောင်းခြင်း"""
+    sec = max(0, int(sec))
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def progress_bar(p: float, length: int = 12) -> str:
+    p = min(max(p, 0.0), 1.0)
+    filled = int(p * length)
+    return "▓" * filled + "░" * (length - filled)
+
+
+async def safe_edit(msg: Message, text: str):
+    try:
+        await msg.edit_text(text)
+    except Exception:
+        pass  # MessageNotModified / FloodWait စတာတွေကို လျစ်လျူရှု
+
+
+# ---------- Transcription ----------
+
+def transcribe_to_srt(file_path: str, srt_file: str, progress: dict):
+    # stable-ts က (ပြီးသွားတဲ့ စက္ကန့်, စုစုပေါင်း စက္ကန့်) ကို ပို့ပေးပါတယ်
+    def on_progress(seek, total):
+        progress["done"] = float(seek)
+        progress["total"] = float(total)
+
     result = model.transcribe(
         file_path,
         language='zh',  # တရုတ်စာအတွက် (လိုအပ်က ပြောင်းနိုင်ပါတယ်)
@@ -56,13 +86,45 @@ def transcribe_to_srt(file_path: str, srt_file: str):
         no_speech_threshold=None,
         logprob_threshold=None,
         vad=True,
-        condition_on_previous_text=False
+        condition_on_previous_text=False,
+        progress_callback=on_progress,
     )
-    # စာတန်းထိုး ဖြတ်တောက်မှုပုံစံ ပြင်ဆင်ခြင်း
     result.regroup()
     result.split_by_length(max_chars=35)
-    # Output SRT ဖိုင်ထုတ်ခြင်း
     result.to_srt_vtt(srt_file, word_level=False)
+
+
+async def show_transcribe_progress(status: Message, progress: dict, start: float, stop: asyncio.Event):
+    """Transcribe လုပ်နေစဉ် ရာခိုင်နှုန်း၊ ကြာချိန်၊ ပြီးမယ့်အချိန် ပြခြင်း"""
+    last_text = ""
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=UPDATE_EVERY)
+            break
+        except asyncio.TimeoutError:
+            pass
+
+        elapsed = time.time() - start
+        total = progress.get("total", 0)
+        done = progress.get("done", 0)
+        p = done / total if total else 0
+
+        if p >= 0.03:
+            eta = elapsed / p * (1 - p)
+            eta_text = f"⏳ ပြီးဖို့ ကျန်ချိန်: ~{fmt_time(eta)}"
+        else:
+            eta_text = "⏳ ပြီးဖို့ ကျန်ချိန်: တွက်ချက်နေဆဲ..."
+
+        text = (
+            "⚙️ AI စနစ်က အသံတွေကို စာသားအဖြစ် ပြောင်းလဲနေပါတယ်...\n\n"
+            f"{progress_bar(p)} {p * 100:.0f}%\n"
+            f"🎧 {fmt_time(done)} / {fmt_time(total)}\n"
+            f"🕒 ကြာချိန်: {fmt_time(elapsed)}\n"
+            f"{eta_text}"
+        )
+        if text != last_text:
+            await safe_edit(status, text)
+            last_text = text
 
 
 # 4. /start Command နှင့် နှုတ်ဆက်စာ
@@ -80,34 +142,63 @@ async def start_command(c: Client, m: Message):
 # 5. မီဒီယာဖိုင်များ လက်ခံဆောင်ရွက်ပေးသည့်အပိုင်း
 @app.on_message((filters.video | filters.audio | filters.document | filters.voice) & filters.private)
 async def handle_media(c: Client, m: Message):
-    # .srt ဖိုင်တွေကို ကျော်သွားဖို့
     if m.document and m.document.file_name and m.document.file_name.lower().endswith(".srt"):
         return
 
-    status = await m.reply_text("📥 ဖိုင်ကို လက်ခံရရှိပါပြီ။ Processing လုပ်နေပါတယ်...")
+    status = await m.reply_text("📥 ဖိုင်ကို လက်ခံရရှိပါပြီ။ ဒေါင်းလုဒ်ဆွဲနေပါတယ်...")
+    job_start = time.time()
 
-    # message တစ်ခုချင်းစီအတွက် folder သီးသန့် (user အများ တစ်ပြိုင်နက်ပို့ရင် မရောအောင်)
     work_dir = os.path.abspath(f"job_{m.chat.id}_{m.id}")
     os.makedirs(work_dir, exist_ok=True)
     srt_file = os.path.join(work_dir, get_srt_name(m))
 
+    # Download progress
+    dl_state = {"last": 0.0}
+    async def dl_progress(current, total):
+        now = time.time()
+        if now - dl_state["last"] < UPDATE_EVERY and current < total:
+            return
+        dl_state["last"] = now
+        p = current / total if total else 0
+        await safe_edit(
+            status,
+            "📥 ဖိုင်ကို ဒေါင်းလုဒ်ဆွဲနေပါတယ်...\n\n"
+            f"{progress_bar(p)} {p * 100:.0f}%\n"
+            f"📦 {current / 1048576:.1f} MB / {total / 1048576:.1f} MB"
+        )
+
+    stop = asyncio.Event()
+    updater = None
+
     try:
-        file_path = await m.download(file_name=work_dir + "/")
+        file_path = await m.download(file_name=work_dir + "/", progress=dl_progress)
 
-        await status.edit_text("⚙️ AI စနစ်က အသံတွေကို စာသားအဖြစ် ပြောင်းလဲနေပါပြီ။ ခေတ္တစောင့်ပေးပါ...")
+        await safe_edit(status, "⚙️ AI စနစ်က အသံတွေကို စာသားအဖြစ် ပြောင်းလဲနေပါပြီ...\n⏳ ပြီးဖို့ ကျန်ချိန်: တွက်ချက်နေဆဲ...")
 
-        # Bot မပိတ်မိအောင် thread သီးသန့်မှာ run ခြင်း
-        await asyncio.to_thread(transcribe_to_srt, file_path, srt_file)
+        progress = {"done": 0.0, "total": 0.0}
+        tr_start = time.time()
+        updater = asyncio.create_task(show_transcribe_progress(status, progress, tr_start, stop))
+
+        await asyncio.to_thread(transcribe_to_srt, file_path, srt_file, progress)
+
+        stop.set()
+        await updater
 
         if os.path.exists(srt_file):
-            await m.reply_document(srt_file, caption="✅ SRT ဖိုင်ကို အောင်မြင်စွာ ထုတ်လုပ်ပေးပြီးပါပြီ။")
+            total_time = fmt_time(time.time() - job_start)
+            await m.reply_document(
+                srt_file,
+                caption=f"✅ SRT ဖိုင်ကို အောင်မြင်စွာ ထုတ်လုပ်ပေးပြီးပါပြီ။\n🕒 စုစုပေါင်း ကြာချိန်: {total_time}"
+            )
         else:
             await m.reply_text("❌ SRT ဖိုင် ထုတ်လို့မရပါ။")
 
     except Exception as e:
         await m.reply_text(f"❌ ချို့ယွင်းချက်ရှိနေပါသည်- {str(e)}")
     finally:
-        # နေရာလွတ်သက်သာအောင် ဖိုင်များကို ပြန်ဖျက်ခြင်း
+        stop.set()
+        if updater and not updater.done():
+            updater.cancel()
         shutil.rmtree(work_dir, ignore_errors=True)
         try:
             await status.delete()
