@@ -28,6 +28,13 @@ BOT_TOKEN = "8462550170:AAEiJ998ntQNvUBTqfin82msFOrnveADyj8"
 
 UPDATE_EVERY = 5  # Progress message ကို စက္ကန့်ဘယ်လောက်တစ်ခါ update လုပ်မလဲ
 
+# ---------- စာတန်းထိုး အချိန်/အရှည် ချိန်ညှိရန် ----------
+MAX_CHARS = 16        # စာတန်းတစ်ကြောင်းမှာ အများဆုံး စာလုံးရေ (တရုတ်စာ) - ရှည်နေရင် လျှော့ပါ
+GAP_SPLIT = 0.6       # စကားရပ်ထားတဲ့ ကြားအချိန် (စက္ကန့်) ဒီထက်ကျော်ရင် စာတန်းခွဲမယ်
+MIN_DUR = 0.30        # ဒီထက်တိုတဲ့ စာတန်းကို ဖယ်မယ် (hallucination ဖြစ်တတ်)
+SUB_OFFSET = 0.0      # စာတန်းတစ်ခုလုံး ရှေ့/နောက်ရွှေ့ရန် (စက္ကန့်)။
+                      # စာတန်းက နောက်ကျနေရင် အနှုတ် (ဥပမာ -0.3)၊ စကားမပြောခင် ပေါ်နေရင် အပေါင်း (+0.2)
+
 # Whisper က စကားမပါတဲ့ အပိုင်းမှာ ထုတ်တတ်တဲ့ watermark / hallucination စာသားများ
 BAD_PHRASES = (
     "created with free version",
@@ -36,6 +43,13 @@ BAD_PHRASES = (
     "subtitles by",
     "subtitle by",
     "thanks for watching",
+    "请不吝点赞",
+    "订阅",
+    "字幕由",
+    "字幕志愿者",
+    "感谢观看",
+    "谢谢观看",
+    "以下是普通话的对话",
 )
 
 app = Client("accurate_srt_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
@@ -85,37 +99,99 @@ def is_junk(text: str) -> bool:
     return any(p in t for p in BAD_PHRASES)
 
 
+def to_wav(file_path: str) -> str:
+    """အသံကို 16kHz mono WAV အဖြစ် အရင်ပြောင်းမယ်။
+    ဗီဒီယိုထဲက audio start offset / VFR ကြောင့် အချိန်လွဲတာကို လျှော့ပေးတယ်။"""
+    wav_path = os.path.splitext(file_path)[0] + "_16k.wav"
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", file_path, "-vn", "-ac", "1", "-ar", "16000",
+             "-af", "aresample=async=1:first_pts=0", wav_path],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return wav_path
+    except Exception:
+        return file_path
+
+
+_TS = re.compile(r"(\d+):(\d+):(\d+),(\d+)")
+
+
+def shift_srt(srt_file: str, offset: float):
+    """SRT ဖိုင်ထဲက အချိန်အားလုံးကို offset စက္ကန့် ရွှေ့မယ်"""
+    if not offset:
+        return
+    def conv(mo):
+        h, m, s, ms = map(int, mo.groups())
+        total = max(0, h * 3600 + m * 60 + s + ms / 1000 + offset)
+        h, rem = divmod(total, 3600)
+        m, s = divmod(rem, 60)
+        return f"{int(h):02d}:{int(m):02d}:{int(s):02d},{int(round((s % 1) * 1000)) % 1000:03d}"
+    with open(srt_file, "r", encoding="utf-8") as f:
+        data = f.read()
+    with open(srt_file, "w", encoding="utf-8") as f:
+        f.write(_TS.sub(conv, data))
+
+
 # ---------- Transcription ----------
 
 def transcribe_to_srt(file_path: str, srt_file: str, progress: dict):
-    # stable-ts က (ပြီးသွားတဲ့ စက္ကန့်, စုစုပေါင်း စက္ကန့်) ကို ပို့ပေးပါတယ်
     def on_progress(seek, total):
         progress["done"] = float(seek)
         progress["total"] = float(total)
 
+    audio_path = to_wav(file_path)
+
     result = model.transcribe(
-        file_path,
-        language='zh',  # တရုတ်စာအတွက် (လိုအပ်က ပြောင်းနိုင်ပါတယ်)
+        audio_path,
+        language='zh',
         task='transcribe',
-        beam_size=10,
+        beam_size=5,
         temperature=0,
-        # စကားမပါတဲ့ အပိုင်းတွေကို ကျော်ဖို့ (watermark hallucination လျှော့ရန်)
         no_speech_threshold=0.6,
         logprob_threshold=-1.0,
-        # တရုတ်စကားပြောဆိုတဲ့ အကြောင်း model ကို သိစေရန်
+        compression_ratio_threshold=2.4,
         initial_prompt="以下是普通话的对话。",
-        vad=True,
-        vad_threshold=0.5,
         condition_on_previous_text=False,
+        # --- အချိန်တိကျစေရန် ---
+        word_timestamps=True,        # စကားလုံးတစ်လုံးချင်း အချိန်ယူမယ်
+        vad=True,                    # Silero VAD နဲ့ စကားပြောတဲ့ အပိုင်းကိုပဲ ယူမယ်
+        vad_threshold=0.4,
+        suppress_silence=True,       # တိတ်ဆိတ်တဲ့အပိုင်းမှာ စာတန်း မဆန့်စေရန်
+        suppress_word_ts=True,
+        nonspeech_error=0.1,
+        only_voice_freq=True,        # လူအသံ frequency ကိုပဲ အချိန်တွက်ရာမှာ သုံးမယ်
+        min_word_dur=0.1,
+        regroup=False,               # အောက်မှာ ကိုယ်တိုင် ပြန်ခွဲမယ်
         progress_callback=on_progress,
     )
 
-    # ကျန်နေသေးတဲ့ watermark segment တွေကို ဖယ်ထုတ်ခြင်း
+    # watermark / hallucination ဖယ်ထုတ်ခြင်း
     result.segments[:] = [s for s in result.segments if not is_junk(s.text)]
 
-    result.regroup()
-    result.split_by_length(max_chars=35)
+    # --- ပြန်ခွဲခြင်း: စာကြောင်းတိုတိုနဲ့ စကားနဲ့ကိုက်အောင် ---
+    result.split_by_punctuation(['。', '？', '！', '；', '?', '!', ';'])
+    result.split_by_gap(GAP_SPLIT)
+    result.split_by_length(max_chars=MAX_CHARS)
+
+    # မလိုအပ်တာတွေ ဖယ်ခြင်း: တိုလွန်းတာ၊ အချည်းနှီးစာသား၊ ထပ်နေတာ
+    cleaned, prev_text = [], None
+    for s in result.segments:
+        text = s.text.strip()
+        if not text or is_junk(text):
+            continue
+        if (s.end - s.start) < MIN_DUR:
+            continue
+        if not re.search(r"[\w\u4e00-\u9fff]", text):  # သင်္ကေတချည်းပဲဆိုရင်
+            continue
+        if text == prev_text:  # ထပ်တူ ထပ်နေတာ (loop hallucination)
+            continue
+        cleaned.append(s)
+        prev_text = text
+    result.segments[:] = cleaned
+
     result.to_srt_vtt(srt_file, word_level=False)
+    shift_srt(srt_file, SUB_OFFSET)
 
 
 async def show_transcribe_progress(status: Message, progress: dict, start: float, stop: asyncio.Event):
