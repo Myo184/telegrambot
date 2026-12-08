@@ -1,23 +1,20 @@
 import os, asyncio, subprocess, sys, time, re, shutil
 
-# 1. Dependency များ ထည့်သွင်းခြင်း
-def install_dependencies():
-    packages = {
-        "pyrogram": "pyrogram",
-        "tgcrypto": "tgcrypto",
-        "nest_asyncio": "nest_asyncio",
-        "whisperx": "whisperx",
-        "funasr": "funasr",
-        "modelscope": "modelscope",
-    }
-    for mod, pkg in packages.items():
-        try:
-            __import__(mod)
-        except ImportError:
-            print(f"📦 Installing {pkg}...")
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "-U", pkg])
 
-install_dependencies()
+# ============ 1. Dependency (မရှိမှ install လုပ်မယ်၊ -U မသုံးတော့) ============
+def ensure(module: str, pkg: str = None):
+    try:
+        __import__(module)
+    except ImportError:
+        pkg = pkg or module
+        print(f"📦 Installing {pkg}...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
+
+
+for _m, _p in [("pyrogram", "pyrogram"), ("tgcrypto", "tgcrypto"),
+               ("nest_asyncio", "nest_asyncio"), ("funasr", "funasr"),
+               ("modelscope", "modelscope"), ("demucs", "demucs")]:
+    ensure(_m, _p)
 
 import nest_asyncio
 from pyrogram import Client, filters
@@ -26,7 +23,7 @@ from pyrogram.types import Message
 nest_asyncio.apply()
 
 
-# 2. Bot Config  (ဒီဖိုင်ကို GitHub စတာတွေမှာ မတင်ပါနဲ့)
+# ============ 2. Config ============
 API_ID = 39266853
 API_HASH = "5ce25081895cf0d95f08382e8a8a1ebc"
 BOT_TOKEN = "8462550170:AAEiJ998ntQNvUBTqfin82msFOrnveADyj8"
@@ -34,30 +31,23 @@ BOT_TOKEN = "8462550170:AAEiJ998ntQNvUBTqfin82msFOrnveADyj8"
 DEVICE = "cuda"
 UPDATE_EVERY = 5
 
-# Engine: "funasr" | "whisperx" | "both" (နှစ်ခုလုံးထုတ်ပြီး နှိုင်းယှဉ်ကြည့်ရန်)
-# Chat ထဲမှာ /engine funasr  စသဖြင့် ပြောင်းလို့ရတယ်
-DEFAULT_ENGINE = "both"
+# Engine: "funasr" (မြန်၊ Mandarin) | "whisperx" (ပိုခိုင်၊ ပထမအကြိမ် install ကြာ) | "both"
+DEFAULT_ENGINE = "funasr"
 
-# ---------- စာတန်းထိုး အချိန်/အရှည် ချိန်ညှိရန် ----------
-MAX_CHARS = 16        # စာတန်းတစ်ကြောင်းမှာ အများဆုံး စာလုံးရေ
-GAP_SPLIT = 0.6       # စကားရပ်ထားတဲ့ ကြားအချိန် ဒီထက်ကျော်ရင် စာတန်းခွဲမယ်
-MIN_DUR = 0.30        # ဒီထက်တိုတဲ့ စာတန်းကို ဖယ်မယ်
-START_OFFSET = 0.0    # စာတန်းစချိန် ရွှေ့ရန် (စက္ကန့်) စောနေရင် အပေါင်း
-END_OFFSET = 0.0      # စာတန်းဆုံးချိန် ရွှေ့ရန် (စက္ကန့်)
+# သီချင်းသံ/BGM ကို ဖယ်ပြီး စကားပြောသံ (vocals) ကိုပဲ ယူမလား
+SEPARATE_VOCALS = True
+
+# ---------- စာတန်းထိုး အချိန်/အရှည် ----------
+MAX_CHARS = 16
+GAP_SPLIT = 0.6
+MIN_DUR = 0.30
+START_OFFSET = 0.0    # စာတန်းစောနေရင် အပေါင်း (ဥပမာ 0.3)
+END_OFFSET = 0.0
 
 BAD_PHRASES = (
-    "created with free version",
-    "for non-commercial use",
-    "amara.org",
-    "subtitles by",
-    "subtitle by",
-    "thanks for watching",
-    "请不吝点赞",
-    "订阅",
-    "字幕由",
-    "字幕志愿者",
-    "感谢观看",
-    "谢谢观看",
+    "created with free version", "for non-commercial use", "amara.org",
+    "subtitles by", "subtitle by", "thanks for watching",
+    "请不吝点赞", "订阅", "字幕由", "字幕志愿者", "感谢观看", "谢谢观看",
     "以下是普通话的对话",
 )
 
@@ -67,13 +57,13 @@ WORD_RE = re.compile(r"[\w\u4e00-\u9fff]")
 
 app = Client("accurate_srt_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
-user_engine = {}                 # chat_id -> engine
-gpu_lock = asyncio.Lock()        # GPU ကို တစ်ခါတည်း တစ်ယောက်ပဲ သုံးစေရန်
-_models = {}                     # Model များကို လိုတဲ့အချိန်မှ တစ်ခါပဲ load လုပ်မယ်
+user_engine = {}
+user_vocals = {}
+gpu_lock = asyncio.Lock()
+_models = {}
 
 
-# ---------- Helper များ ----------
-
+# ============ Helper များ ============
 def get_base_name(m: Message) -> str:
     media = m.video or m.audio or m.document or m.voice
     name = getattr(media, "file_name", None) or f"voice_{m.id}"
@@ -106,22 +96,44 @@ def is_junk(text: str) -> bool:
     return any(p in t for p in BAD_PHRASES)
 
 
-def to_wav(file_path: str) -> str:
-    wav_path = os.path.splitext(file_path)[0] + "_16k.wav"
+def run_ffmpeg(args):
+    subprocess.run(["ffmpeg", "-y", *args], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def to_wav16(src: str, dst: str) -> str:
+    """16kHz mono WAV (အသံပမာဏ ညှိပေး၊ video offset/VFR ကြောင့် လွဲတာ လျှော့)"""
     try:
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", file_path, "-vn", "-ac", "1", "-ar", "16000",
-             "-af", "aresample=async=1:first_pts=0", wav_path],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        return wav_path
+        run_ffmpeg(["-i", src, "-vn", "-ac", "1", "-ar", "16000",
+                    "-af", "aresample=async=1:first_pts=0,highpass=f=80,dynaudnorm",
+                    dst])
+        return dst
     except Exception:
-        return file_path
+        return src
 
 
-# ---------- စာလုံးအချိန် → စာတန်းကြောင်း ----------
-# tokens = [(စာလုံး, start, end)]  (ပုဒ်ဖြတ်သင်္ကေတတွေမှာ start/end = None)
+def separate_vocals(file_path: str, work_dir: str):
+    """Demucs နဲ့ BGM/သီချင်းသံ ဖယ်ပြီး vocals အပိုင်းကိုပဲ ယူမယ်။ မရရင် None"""
+    try:
+        src = os.path.join(work_dir, "src_44k.wav")
+        run_ffmpeg(["-i", file_path, "-vn", "-ac", "2", "-ar", "44100", src])
+        out = os.path.join(work_dir, "sep")
+        r = subprocess.run(
+            [sys.executable, "-m", "demucs.separate", "-n", "htdemucs",
+             "--two-stems", "vocals", "-d", DEVICE, "-o", out, src],
+            capture_output=True, text=True,
+        )
+        vocals = os.path.join(out, "htdemucs", "src_44k", "vocals.wav")
+        if r.returncode == 0 and os.path.exists(vocals):
+            return vocals
+        print("⚠️ Demucs မအောင်မြင်ပါ:", r.stderr[-500:])
+    except Exception as e:
+        print("⚠️ Vocal separation error:", e)
+    return None
 
+
+# ============ စာလုံးအချိန် → စာတန်းကြောင်း ============
+# tokens = [(စာလုံး, start, end)]  ("\n" = အပိုင်းဆုံး၊ start=None = ပုဒ်ဖြတ်)
 def build_lines(tokens):
     lines, cur = [], []
     last_end = None
@@ -175,7 +187,7 @@ def write_srt(lines, srt_file: str):
             continue
         out.append([s + START_OFFSET, e + END_OFFSET, t])
         prev = t
-    for i in range(len(out) - 1):          # စာတန်းမထပ်စေရန်
+    for i in range(len(out) - 1):
         limit = out[i + 1][0] - 0.02
         if out[i][1] > limit:
             out[i][1] = max(out[i][0] + 0.1, limit)
@@ -184,41 +196,7 @@ def write_srt(lines, srt_file: str):
             f.write(f"{i}\n{srt_time(s)} --> {srt_time(e)}\n{t}\n\n")
 
 
-# ---------- Engine 1: WhisperX (Whisper + wav2vec2 forced alignment) ----------
-
-def get_whisperx():
-    if "wx" not in _models:
-        import whisperx
-        asr = whisperx.load_model(
-            "large-v3", DEVICE, compute_type="float16", language="zh",
-            asr_options={"initial_prompt": "以下是普通话的对话。",
-                         "condition_on_previous_text": False},
-        )
-        align_model, meta = whisperx.load_align_model(language_code="zh", device=DEVICE)
-        _models["wx"] = (whisperx, asr, align_model, meta)
-    return _models["wx"]
-
-
-def run_whisperx(wav_path: str, srt_file: str):
-    whisperx, asr, align_model, meta = get_whisperx()
-    audio = whisperx.load_audio(wav_path)
-    result = asr.transcribe(audio, batch_size=16, language="zh")
-    segs = [s for s in result["segments"] if not is_junk(s["text"])]
-    aligned = whisperx.align(segs, align_model, meta, audio, DEVICE,
-                             return_char_alignments=False)
-    tokens = []
-    for seg in aligned["segments"]:
-        for w in seg.get("words", []):
-            if "start" in w and "end" in w:
-                tokens.append((w["word"], w["start"], w["end"]))
-            else:
-                tokens.append((w["word"], None, None))
-        tokens.append(("\n", None, None))
-    write_srt(build_lines(tokens), srt_file)
-
-
-# ---------- Engine 2: FunASR (Paraformer-zh, Mandarin အတွက် အထူး) ----------
-
+# ============ Engine 1: FunASR ============
 def get_funasr():
     if "fa" not in _models:
         from funasr import AutoModel
@@ -250,7 +228,6 @@ def run_funasr(wav_path: str, srt_file: str):
                 else:
                     tokens.append((ch, None, None))
         elif "start" in it and "end" in it and wordlike:
-            # စာလုံးအချိန် မကိုက်ရင် စာကြောင်းအချိန်ကို အချိုးကျ ခွဲမယ်
             s0, e0 = it["start"] / 1000, it["end"] / 1000
             n, k = len(wordlike), 0
             for ch in text:
@@ -265,17 +242,56 @@ def run_funasr(wav_path: str, srt_file: str):
     write_srt(build_lines(tokens), srt_file)
 
 
+# ============ Engine 2: WhisperX (လိုမှ install လုပ်မယ်) ============
+def get_whisperx():
+    if "wx" not in _models:
+        ensure("whisperx", "whisperx")
+        import whisperx
+        asr = whisperx.load_model(
+            "large-v3", DEVICE, compute_type="float16", language="zh",
+            asr_options={"initial_prompt": "以下是普通话的对话。",
+                         "condition_on_previous_text": False},
+        )
+        align_model, meta = whisperx.load_align_model(language_code="zh", device=DEVICE)
+        _models["wx"] = (whisperx, asr, align_model, meta)
+    return _models["wx"]
+
+
+def run_whisperx(wav_path: str, srt_file: str):
+    whisperx, asr, align_model, meta = get_whisperx()
+    audio = whisperx.load_audio(wav_path)
+    result = asr.transcribe(audio, batch_size=16, language="zh")
+    segs = [s for s in result["segments"] if not is_junk(s["text"])]
+    aligned = whisperx.align(segs, align_model, meta, audio, DEVICE,
+                             return_char_alignments=False)
+    tokens = []
+    for seg in aligned["segments"]:
+        for w in seg.get("words", []):
+            if "start" in w and "end" in w:
+                tokens.append((w["word"], w["start"], w["end"]))
+            else:
+                tokens.append((w["word"], None, None))
+        tokens.append(("\n", None, None))
+    write_srt(build_lines(tokens), srt_file)
+
+
 ENGINES = {"funasr": run_funasr, "whisperx": run_whisperx}
 
 
-def transcribe_job(file_path: str, outputs: dict):
-    """outputs = {engine_name: srt_path}"""
-    wav = to_wav(file_path)
+def transcribe_job(file_path: str, work_dir: str, outputs: dict, use_vocals: bool, stage: dict):
+    source = file_path
+    if use_vocals:
+        stage["label"] = "🎵 BGM/သီချင်းသံ ဖယ်နေပါတယ်"
+        vocals = separate_vocals(file_path, work_dir)
+        if vocals:
+            source = vocals
+    wav = to_wav16(source, os.path.join(work_dir, "audio_16k.wav"))
     for name, srt in outputs.items():
+        stage["label"] = f"⚙️ {name} နဲ့ စာသားပြောင်းနေပါတယ်"
         ENGINES[name](wav, srt)
 
 
-async def show_progress(status: Message, start: float, stop: asyncio.Event, label: str):
+async def show_progress(status: Message, start: float, stop: asyncio.Event, stage: dict):
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), timeout=UPDATE_EVERY)
@@ -284,20 +300,18 @@ async def show_progress(status: Message, start: float, stop: asyncio.Event, labe
             pass
         await safe_edit(
             status,
-            f"⚙️ {label} နဲ့ အသံတွေကို စာသားအဖြစ် ပြောင်းနေပါတယ်...\n"
+            f"{stage.get('label', '⚙️ လုပ်ဆောင်နေပါတယ်')}...\n"
             f"🕒 ကြာချိန်: {fmt_time(time.time() - start)}"
         )
 
 
-# 3. Commands
+# ============ 3. Commands ============
 @app.on_message(filters.command("start") & filters.private)
 async def start_command(c: Client, m: Message):
     await m.reply_text(
         "👋 မင်္ဂလာပါ။ Video/Audio/Voice ပို့လိုက်ရင် SRT စာတန်းထိုးဖိုင် ထုတ်ပေးပါမယ်။\n\n"
-        "⚙️ Engine ရွေးရန်:\n"
-        "/engine funasr - Mandarin အတွက် (အချိန်တိကျ)\n"
-        "/engine whisperx - Whisper + alignment\n"
-        "/engine both - နှစ်ခုလုံးထုတ်ပြီး နှိုင်းယှဉ်မယ်"
+        "⚙️ /engine funasr | whisperx | both\n"
+        "🎵 /vocals on | off  (BGM/သီချင်းသံ ဖယ်ခြင်း)"
     )
 
 
@@ -306,13 +320,25 @@ async def engine_command(c: Client, m: Message):
     arg = m.command[1].lower() if len(m.command) > 1 else ""
     if arg in ("funasr", "whisperx", "both"):
         user_engine[m.chat.id] = arg
-        await m.reply_text(f"✅ Engine ကို {arg} သို့ ပြောင်းပြီးပါပြီ။")
+        extra = "\n(whisperx ကို ပထမအကြိမ်သုံးရင် install/download ကြာပါမယ်)" if arg != "funasr" else ""
+        await m.reply_text(f"✅ Engine = {arg}{extra}")
     else:
-        cur = user_engine.get(m.chat.id, DEFAULT_ENGINE)
-        await m.reply_text(f"လက်ရှိ engine: {cur}\nသုံးနည်း: /engine funasr | whisperx | both")
+        await m.reply_text(f"လက်ရှိ engine: {user_engine.get(m.chat.id, DEFAULT_ENGINE)}\n"
+                           "/engine funasr | whisperx | both")
 
 
-# 4. မီဒီယာဖိုင်များ လက်ခံခြင်း
+@app.on_message(filters.command("vocals") & filters.private)
+async def vocals_command(c: Client, m: Message):
+    arg = m.command[1].lower() if len(m.command) > 1 else ""
+    if arg in ("on", "off"):
+        user_vocals[m.chat.id] = arg == "on"
+        await m.reply_text(f"✅ BGM ဖယ်ခြင်း = {arg}")
+    else:
+        cur = user_vocals.get(m.chat.id, SEPARATE_VOCALS)
+        await m.reply_text(f"BGM ဖယ်ခြင်း: {'on' if cur else 'off'}\n/vocals on | off")
+
+
+# ============ 4. မီဒီယာဖိုင် လက်ခံခြင်း ============
 @app.on_message((filters.video | filters.audio | filters.document | filters.voice) & filters.private)
 async def handle_media(c: Client, m: Message):
     if m.document and m.document.file_name and m.document.file_name.lower().endswith(".srt"):
@@ -320,6 +346,7 @@ async def handle_media(c: Client, m: Message):
 
     engine = user_engine.get(m.chat.id, DEFAULT_ENGINE)
     names = ["funasr", "whisperx"] if engine == "both" else [engine]
+    use_vocals = user_vocals.get(m.chat.id, SEPARATE_VOCALS)
 
     status = await m.reply_text("📥 ဖိုင်ကို လက်ခံရရှိပါပြီ။ ဒေါင်းလုဒ်ဆွဲနေပါတယ်...")
     job_start = time.time()
@@ -356,10 +383,9 @@ async def handle_media(c: Client, m: Message):
         if gpu_lock.locked():
             await safe_edit(status, "⏳ ရှေ့က ဖိုင်ပြီးဖို့ စောင့်နေပါတယ်...")
         async with gpu_lock:
-            tr_start = time.time()
-            updater = asyncio.create_task(
-                show_progress(status, tr_start, stop, "+".join(names)))
-            await asyncio.to_thread(transcribe_job, file_path, outputs)
+            stage = {"label": "⚙️ လုပ်ဆောင်နေပါတယ်"}
+            updater = asyncio.create_task(show_progress(status, time.time(), stop, stage))
+            await asyncio.to_thread(transcribe_job, file_path, work_dir, outputs, use_vocals, stage)
             stop.set()
             await updater
 
@@ -371,7 +397,7 @@ async def handle_media(c: Client, m: Message):
                     srt, caption=f"✅ {n} SRT\n🕒 စုစုပေါင်း ကြာချိန်: {total_time}")
                 sent = True
         if not sent:
-            await m.reply_text("❌ SRT ဖိုင် ထုတ်လို့မရပါ။")
+            await m.reply_text("❌ SRT ဖိုင် ထုတ်လို့မရပါ။ (စကားပြောသံ မတွေ့ခြင်း ဖြစ်နိုင်ပါတယ်)")
 
     except Exception as e:
         await m.reply_text(f"❌ ချို့ယွင်းချက်ရှိနေပါသည်- {e}")
@@ -386,10 +412,19 @@ async def handle_media(c: Client, m: Message):
             pass
 
 
-# 5. Main Loop
+# ============ 5. Main Loop ============
 async def run_bot():
     async with app:
         print("\n🚀 SRT BOT Online ဖြစ်နေပါပြီ 🚀")
+        # ပထမဖိုင်မြန်စေဖို့ default engine ကို ကြိုတင် load လုပ်ထားမယ်
+        if DEFAULT_ENGINE in ("funasr", "both"):
+            try:
+                async with gpu_lock:
+                    print("⏳ FunASR model ကို ကြိုတင် load လုပ်နေပါတယ်...")
+                    await asyncio.to_thread(get_funasr)
+                    print("✅ FunASR Ready")
+            except Exception as e:
+                print("⚠️ FunASR preload မအောင်မြင်ပါ:", e)
         while True:
             await asyncio.sleep(1)
 
