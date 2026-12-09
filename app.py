@@ -2,7 +2,7 @@ import os, asyncio, subprocess, sys, time, re, shutil
 
 # 1. Dependency များ ထည့်သွင်းခြင်း
 def install_dependencies():
-    packages = ["stable-ts", "pyrogram", "tgcrypto", "nest_asyncio", "demucs"]
+    packages = ["stable-ts", "pyrogram", "tgcrypto", "nest_asyncio", "demucs", "silero-vad"]
     for package in packages:
         try:
             p_name = "stable_whisper" if package == "stable-ts" else package.replace("-", "_")
@@ -64,10 +64,11 @@ BASE_DUR = 0.8            # စာတန်းတစ်ခုရဲ့ အခြ
 LEAD_TRIM = 0.7           # ရှည်လွန်းရင် ပိုနေတဲ့အချိန်ရဲ့ ဘယ်လောက်ရာခိုင်နှုန်းကို ရှေ့ကဖြတ်မလဲ (0-1)
                           # စောပေါ်တာ ပိုများရင် တိုးပါ (0.9)၊ နောက်ကျပိုနေရင် လျှော့ပါ (0.5)
 
-# --- စာတန်းကြားမှာ ပျောက်သွားတဲ့ စကားကို ပြန်ရှာခြင်း (အသစ်) ---
-GAP_FILL = True           # စာတန်းမပါတဲ့ ကြားအချိန်ရှည်တွေကို သီးသန့် ပြန်စစ်မယ်
-GAP_FILL_MIN = 2.5        # ဒီစက္ကန့်ထက်ရှည်တဲ့ ကြားအချိန်ကို ပြန်စစ်မယ် (စမ်းကြည့်ပြီး 2.0 - 4.0 ချိန်ပါ)
-GAP_FILL_MIN_PROB = 0.35  # ပြန်ရှာရလဒ်ရဲ့ စကားလုံး ယုံကြည်မှု ဒီထက်နည်းရင် (ဂီတက ထွက်တဲ့ အလကားစာ) ပယ်မယ်
+# --- စာတန်းမပါဘဲ ပျောက်သွားတဲ့ စကားကို ပြန်ရှာခြင်း ---
+GAP_FILL = True           # Silero VAD နဲ့ စကားပြောအပိုင်းကို သီးသန့်ရှာပြီး စာတန်းမပါတာကို ပြန်စစ်မယ်
+FILL_COVER = 0.25         # စကားပြောအပိုင်းကို စာတန်းက ဒီအချိုးထက်နည်းနည်းပဲ ဖုံးထားရင် "ပျောက်"လို့ သတ်မှတ်မယ်
+GAP_FILL_MIN = 2.5        # (VAD မရရင် အရန်နည်း) ဒီစက္ကန့်ထက်ရှည်တဲ့ စာတန်းကြားကို ပြန်စစ်မယ်
+GAP_FILL_MIN_PROB = 0.3   # ပြန်ရှာရလဒ်ရဲ့ စကားလုံး ယုံကြည်မှု ဒီထက်နည်းရင် (ဂီတက ထွက်တဲ့ အလကားစာ) ပယ်မယ်
 
 USE_DEMUCS = False    # သီချင်းသံ အရမ်းများရင်မှ True လုပ်ပါ (ဂီတကို ဖယ်ပြီး စကားသံကိုပဲ ယူမယ်၊ ပိုနှေးမယ်)
 
@@ -239,9 +240,144 @@ def _audio_duration(path: str) -> float:
         return 0.0
 
 
-def fill_gaps(result, audio_path: str, total_dur: float) -> int:
-    """စာတန်းမပါတဲ့ ကြားအချိန်ရှည်တွေ (ဥပမာ ပထမ ၃၀ စက္ကန့်) ကို no_speech စစ်ထုတ်မှု မပါဘဲ သီးသန့် ပြန်စစ်ပြီး ပေါင်းထည့်မယ်။
-    Whisper က ၃၀ စက္ကန့်တစ်ပိုင်း ကြည့်တာမို့ ဂီတလွှမ်းတဲ့ အပိုင်းတစ်ခုလုံးကို ကျော်သွားတတ်လို့ ဒီအဆင့် လိုတယ်။"""
+def _covered(segs, a: float, b: float) -> float:
+    """a-b အပိုင်းကို ရှိပြီးသား စာတန်းတွေက ဘယ်လောက်အချိုး ဖုံးထားလဲ"""
+    return sum(max(0.0, min(b, s.end) - max(a, s.start)) for s in segs) / max(b - a, 1e-6)
+
+
+def _transcribe_piece(piece_path: str):
+    """အသံအပိုင်းတိုလေးကို no_speech စစ်ထုတ်မှုမပါဘဲ ပြန်စစ်မယ် (ဂီတပါလည်း မကျော်စေရန်)"""
+    return model.transcribe(
+        piece_path,
+        language='zh',
+        task='transcribe',
+        beam_size=5,
+        temperature=(0.0, 0.2, 0.4),
+        no_speech_threshold=None,
+        logprob_threshold=None,
+        compression_ratio_threshold=2.4,
+        condition_on_previous_text=False,
+        initial_prompt="以下是普通话的对话。",
+        word_timestamps=True,
+        vad=False,
+        suppress_silence=False,
+        suppress_word_ts=False,
+        max_instant_words=1.0,
+        regroup=False,
+    )
+
+
+def _norm_text(t: str) -> str:
+    return re.sub(r"[^\w\u4e00-\u9fff]", "", t)
+
+
+def _near_duplicate(segs, s, text: str) -> bool:
+    n = _norm_text(text)
+    if not n:
+        return False
+    for o in segs:
+        if abs(o.start - s.start) >= 5:
+            continue
+        m = _norm_text(o.text)
+        if m and (n in m or m in n):
+            return True
+    return False
+
+
+def _accept_piece_segments(result, sub, offset: float, lo: float, hi: float) -> int:
+    """ပြန်ရှာတွေ့တဲ့ စာတန်းတွေကို စစ်ထုတ်ပြီး result ထဲ ထည့်မယ်"""
+    sub.offset_time(offset)
+    added = 0
+    for s in sub.segments:
+        text = s.text.strip()
+        if not text or is_junk(text):
+            continue
+        if s.end < lo or s.start > hi:
+            continue
+        if _covered(result.segments, s.start, s.end) > 0.6:   # ရှိပြီးသား စာတန်းနဲ့ ထပ်နေတာ
+            continue
+        if _near_duplicate(result.segments, s, text):
+            continue   # ဘေးမှာ စာသားအတူတူ ရှိပြီးသား (ထပ်ထည့်မယ့် duplicate)
+        probs = [w.probability for w in (s.words or [])
+                 if getattr(w, "probability", None) is not None]
+        if probs and (sum(probs) / len(probs)) < GAP_FILL_MIN_PROB:
+            continue   # ယုံကြည်မှုနည်း = ဂီတက ထွက်တဲ့ hallucination ဖြစ်နိုင်
+        result.segments.append(s)
+        added += 1
+    return added
+
+
+def _find_speech_chunks(audio_path: str):
+    """Silero VAD နဲ့ အသံတစ်ခုလုံးထဲက စကားပြောအပိုင်းတွေကို ရှာမယ် (ဂီတပါလည်း စကားကို ဖမ်းနိုင်)"""
+    global _vad_model
+    import wave
+    import numpy as np
+    import torch
+    from silero_vad import load_silero_vad, get_speech_timestamps
+    if _vad_model is None:
+        _vad_model = load_silero_vad()
+    with wave.open(audio_path) as w:
+        data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    ts = get_speech_timestamps(
+        torch.from_numpy(data), _vad_model,
+        threshold=0.3, sampling_rate=16000,
+        min_speech_duration_ms=250, min_silence_duration_ms=200,
+        max_speech_duration_s=4, speech_pad_ms=100,
+        return_seconds=True,
+    )
+    return [(float(t["start"]), float(t["end"])) for t in ts]
+
+
+_vad_model = None
+
+
+def fill_missing(result, audio_path: str, total_dur: float):
+    """စာတန်းမပါဘဲ ပျောက်နေတဲ့ စကားပြောအပိုင်းတွေ (ဥပမာ ပထမ ၃၀ စက္ကန့်) ကို ပြန်ရှာပြီး ပေါင်းထည့်မယ်။
+    Whisper က ၃၀ စက္ကန့်တစ်ပိုင်းကြည့်တာမို့ ဂီတလွှမ်းတဲ့ window တစ်ခုလုံးကို ကျော်သွားတတ်လို့ ဒီအဆင့် လိုတယ်။
+    ပြန်ထုတ်ပေးတာ: (ထပ်ထည့်တဲ့ စာတန်းအရေအတွက်, မှတ်ချက်စာသား)"""
+    notes, added = [], 0
+    base = os.path.splitext(audio_path)[0]
+
+    # ---- နည်း (က): VAD နဲ့ စကားပြောအပိုင်းရှာ၊ စာတန်းမဖုံးတာကို ပြန်စစ် ----
+    try:
+        chunks = _find_speech_chunks(audio_path)
+        cands = [(a, b) for a, b in chunks
+                 if (b - a) >= 0.6 and _covered(result.segments, a, b) < FILL_COVER]
+        merged = []
+        for a, b in cands:                                  # ကပ်လျက်ပျောက်တာတွေကို ၁၀ စက္ကန့်အထိ ပေါင်း
+            if merged and a - merged[-1][1] < 0.6 and b - merged[-1][0] <= 10:
+                merged[-1] = (merged[-1][0], b)
+            else:
+                merged.append((a, b))
+        notes.append(f"vad {len(chunks)} chunks, {len(merged)} missing")
+        for i, (a, b) in enumerate(merged):
+            ca = max(0.0, a - 0.2)
+            cb = min(total_dur, b + 0.2) if total_dur else b + 0.2
+            piece = f"{base}_fill{i}.wav"
+            if not _slice_audio(audio_path, ca, cb - ca, piece):
+                continue
+            try:
+                sub = _transcribe_piece(piece)
+                n = _accept_piece_segments(result, sub, ca, a - 0.3, b + 0.7)
+                added += n
+                if n:
+                    notes.append(f"{a:.0f}-{b:.0f}s:+{n}")
+            except Exception as e:
+                print(f"⚠️ {a:.1f}-{b:.1f}s ပြန်စစ်မရပါ: {e}")
+            finally:
+                try:
+                    os.remove(piece)
+                except Exception:
+                    pass
+        if added:
+            result.segments.sort(key=lambda s: s.start)
+            result.reassign_ids()
+        return added, "; ".join(notes[:8])
+    except Exception as e:
+        print("⚠️ VAD နည်း မရလို့ gap နည်းနဲ့ ပြောင်းပါမယ်:", e)
+        notes.append("vad failed")
+
+    # ---- နည်း (ခ): အရန်နည်း - စာတန်းကြားရှည်တွေကို တစ်ခုလုံး ပြန်စစ် ----
     segs = sorted(result.segments, key=lambda s: s.start)
     gaps, prev = [], 0.0
     for s in segs:
@@ -250,9 +386,6 @@ def fill_gaps(result, audio_path: str, total_dur: float) -> int:
         prev = max(prev, s.end)
     if total_dur and total_dur - prev >= GAP_FILL_MIN:
         gaps.append((prev, total_dur))
-
-    added = 0
-    base = os.path.splitext(audio_path)[0]
     for i, (a, b) in enumerate(gaps):
         ca = max(0.0, a - 0.2)
         cb = min(total_dur, b + 0.2) if total_dur else b + 0.2
@@ -260,51 +393,22 @@ def fill_gaps(result, audio_path: str, total_dur: float) -> int:
         if not _slice_audio(audio_path, ca, cb - ca, piece):
             continue
         try:
-            sub = model.transcribe(
-                piece,
-                language='zh',
-                task='transcribe',
-                beam_size=5,
-                temperature=(0.0, 0.2, 0.4),
-                no_speech_threshold=None,      # ဂီတကြောင့် "စကားမဟုတ်" ဆိုပြီး မကျော်စေရန်
-                logprob_threshold=None,
-                compression_ratio_threshold=2.4,
-                condition_on_previous_text=False,
-                initial_prompt="以下是普通话的对话。",
-                word_timestamps=True,
-                vad=False,
-                suppress_silence=False,
-                suppress_word_ts=False,
-                max_instant_words=1.0,
-                regroup=False,
-            )
+            sub = _transcribe_piece(piece)
+            n = _accept_piece_segments(result, sub, ca, a - 0.3, b + 0.5)
+            added += n
+            if n:
+                notes.append(f"gap {a:.0f}-{b:.0f}s:+{n}")
         except Exception as e:
             print(f"⚠️ gap {a:.1f}-{b:.1f}s ပြန်စစ်မရပါ: {e}")
-            continue
         finally:
             try:
                 os.remove(piece)
             except Exception:
                 pass
-
-        sub.offset_time(ca)
-        for s in sub.segments:
-            text = s.text.strip()
-            if not text or is_junk(text):
-                continue
-            if s.start < a - 0.3 or s.end > b + 0.5:   # ဘေးက စာတန်းနဲ့ ထပ်နေတာ ပယ်
-                continue
-            probs = [w.probability for w in (s.words or [])
-                     if getattr(w, "probability", None) is not None]
-            if probs and (sum(probs) / len(probs)) < GAP_FILL_MIN_PROB:
-                continue   # ယုံကြည်မှုနည်း = ဂီတက ထွက်တဲ့ hallucination ဖြစ်နိုင်
-            result.segments.append(s)
-            added += 1
-
     if added:
         result.segments.sort(key=lambda s: s.start)
         result.reassign_ids()
-    return added
+    return added, "; ".join(notes[:8])
 
 
 def tidy_timing(result):
@@ -351,14 +455,15 @@ def transcribe_to_srt(file_path: str, srt_file: str, progress: dict) -> str:
     else:
         result = _run_transcribe(audio_path, on_progress, False)
 
-    # စာတန်းမပါတဲ့ ကြားအချိန်ရှည်တွေကို ပြန်စစ်ပြီး ပျောက်နေတဲ့ စကားကို ပြန်ထည့်ခြင်း
-    added = 0
+    # စာတန်းမပါဘဲ ပျောက်နေတဲ့ စကားပြောအပိုင်းတွေကို ပြန်ရှာပြီး ထည့်ခြင်း
+    added, fill_note = 0, ""
     if GAP_FILL:
         try:
             total_dur = progress.get("total") or _audio_duration(audio_path)
-            added = fill_gaps(result, audio_path, total_dur)
+            added, fill_note = fill_missing(result, audio_path, total_dur)
         except Exception as e:
-            print("⚠️ gap fill မအောင်မြင်ပါ:", e)
+            fill_note = f"fill error: {e}"
+            print("⚠️ fill မအောင်မြင်ပါ:", e)
 
     # watermark / hallucination ဖယ်ထုတ်ခြင်း
     result.segments[:] = [s for s in result.segments if not is_junk(s.text)]
@@ -389,7 +494,7 @@ def transcribe_to_srt(file_path: str, srt_file: str, progress: dict) -> str:
 
     result.to_srt_vtt(srt_file, word_level=False)
     shift_srt(srt_file, SUB_OFFSET)
-    return f"{mode}, {len(cleaned)} lines, +{added} gap-filled"
+    return f"{mode}, {len(cleaned)} lines, +{added} recovered | {fill_note}"
 
 
 async def show_transcribe_progress(status: Message, progress: dict, start: float, stop: asyncio.Event):
