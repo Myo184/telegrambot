@@ -68,8 +68,9 @@ LEAD_TRIM = 0.7           # ရှည်လွန်းရင် ပိုနေ
 GAP_FILL = True           # Silero VAD နဲ့ စကားပြောအပိုင်းကို သီးသန့်ရှာပြီး စာတန်းမပါတာကို ပြန်စစ်မယ်
 FILL_COVER = 0.25         # စကားပြောအပိုင်းကို စာတန်းက ဒီအချိုးထက်နည်းနည်းပဲ ဖုံးထားရင် "ပျောက်"လို့ သတ်မှတ်မယ်
 GAP_FILL_MIN = 2.5        # (VAD မရရင် အရန်နည်း) ဒီစက္ကန့်ထက်ရှည်တဲ့ စာတန်းကြားကို ပြန်စစ်မယ်
-GAP_FILL_MIN_PROB = 0.3   # ပြန်ရှာရလဒ်ရဲ့ စကားလုံး ယုံကြည်မှု ဒီထက်နည်းရင် (ဂီတက ထွက်တဲ့ အလကားစာ) ပယ်မယ်
+GAP_FILL_MIN_PROB = 0.2   # ပြန်ရှာရလဒ်ရဲ့ စကားလုံး ယုံကြည်မှု ဒီထက်နည်းရင် (ဂီတက ထွက်တဲ့ အလကားစာ) ပယ်မယ်
 
+DEBUG_FILL = True         # SRT နောက်မှာ debug.txt ပါ ပို့မယ် (ဘာကြောင့် မဖြည့်နိုင်လဲ ကြည့်ဖို့)
 USE_DEMUCS = False    # သီချင်းသံ အရမ်းများရင်မှ True လုပ်ပါ (ဂီတကို ဖယ်ပြီး စကားသံကိုပဲ ယူမယ်၊ ပိုနှေးမယ်)
 
 # Whisper က စကားမပါတဲ့ အပိုင်းမှာ ထုတ်တတ်တဲ့ watermark / hallucination စာသားများ
@@ -245,10 +246,9 @@ def _covered(segs, a: float, b: float) -> float:
     return sum(max(0.0, min(b, s.end) - max(a, s.start)) for s in segs) / max(b - a, 1e-6)
 
 
-def _transcribe_piece(piece_path: str):
+def _transcribe_piece(piece_path: str, denoise: bool = False):
     """အသံအပိုင်းတိုလေးကို no_speech စစ်ထုတ်မှုမပါဘဲ ပြန်စစ်မယ် (ဂီတပါလည်း မကျော်စေရန်)"""
-    return model.transcribe(
-        piece_path,
+    kwargs = dict(
         language='zh',
         task='transcribe',
         beam_size=5,
@@ -265,6 +265,31 @@ def _transcribe_piece(piece_path: str):
         max_instant_words=1.0,
         regroup=False,
     )
+    if denoise:
+        kwargs["denoiser"] = "demucs"          # ဂီတကို ဖယ်ပြီး စကားသံကိုပဲ ယူမယ်
+        kwargs["denoiser_options"] = dict(device="cuda")
+    return model.transcribe(piece_path, **kwargs)
+
+
+def _mean_prob(s):
+    probs = [w.probability for w in (s.words or [])
+             if getattr(w, "probability", None) is not None]
+    return (sum(probs) / len(probs)) if probs else None
+
+
+def _trusted(s) -> bool:
+    """Whisper က ဂီတပေါ်မှာ ဖန်တီးထုတ်တဲ့ အလကားစာတန်း (hallucination) မဟုတ်ဘူးလား"""
+    text = s.text.strip()
+    if not text or is_junk(text):
+        return False
+    dur = max(s.end - s.start, 1e-6)
+    chars = len(re.sub(r"\s+", "", text))
+    if dur > 12 and chars / dur < 1.0:        # ရှည်လျားပြီး စာလုံးနည်း = ဂီတပေါ် ဆွဲဆန့်ထားတာ
+        return False
+    p = _mean_prob(s)
+    if p is not None and p < 0.2:
+        return False
+    return True
 
 
 def _norm_text(t: str) -> str:
@@ -284,26 +309,31 @@ def _near_duplicate(segs, s, text: str) -> bool:
     return False
 
 
-def _accept_piece_segments(result, sub, offset: float, lo: float, hi: float) -> int:
+def _accept_piece_segments(result, sub, offset: float, lo: float, hi: float, dbg=None) -> int:
     """ပြန်ရှာတွေ့တဲ့ စာတန်းတွေကို စစ်ထုတ်ပြီး result ထဲ ထည့်မယ်"""
     sub.offset_time(offset)
     added = 0
     for s in sub.segments:
         text = s.text.strip()
+        p = _mean_prob(s)
+        tag = f"    {s.start:.1f}-{s.end:.1f}s p={'-' if p is None else format(p, '.2f')} '{text}'"
         if not text or is_junk(text):
-            continue
-        if s.end < lo or s.start > hi:
-            continue
-        if _covered(result.segments, s.start, s.end) > 0.6:   # ရှိပြီးသား စာတန်းနဲ့ ထပ်နေတာ
-            continue
-        if _near_duplicate(result.segments, s, text):
-            continue   # ဘေးမှာ စာသားအတူတူ ရှိပြီးသား (ထပ်ထည့်မယ့် duplicate)
-        probs = [w.probability for w in (s.words or [])
-                 if getattr(w, "probability", None) is not None]
-        if probs and (sum(probs) / len(probs)) < GAP_FILL_MIN_PROB:
-            continue   # ယုံကြည်မှုနည်း = ဂီတက ထွက်တဲ့ hallucination ဖြစ်နိုင်
-        result.segments.append(s)
-        added += 1
+            reason = "junk"
+        elif s.end < lo or s.start > hi:
+            reason = "outside chunk"
+        elif _covered(result.segments, s.start, s.end) > 0.6:
+            reason = "already covered"
+        elif _near_duplicate(result.segments, s, text):
+            reason = "duplicate of nearby subtitle"
+        elif p is not None and p < GAP_FILL_MIN_PROB:
+            reason = f"low confidence (<{GAP_FILL_MIN_PROB})"
+        else:
+            reason = None
+        if dbg is not None:
+            dbg.append(tag + (f"  -> dropped: {reason}" if reason else "  -> KEPT"))
+        if reason is None:
+            result.segments.append(s)
+            added += 1
     return added
 
 
@@ -331,12 +361,23 @@ def _find_speech_chunks(audio_path: str):
 _vad_model = None
 
 
-def fill_missing(result, audio_path: str, total_dur: float):
+def fill_missing(result, audio_path: str, total_dur: float, dbg=None):
     """စာတန်းမပါဘဲ ပျောက်နေတဲ့ စကားပြောအပိုင်းတွေ (ဥပမာ ပထမ ၃၀ စက္ကန့်) ကို ပြန်ရှာပြီး ပေါင်းထည့်မယ်။
     Whisper က ၃၀ စက္ကန့်တစ်ပိုင်းကြည့်တာမို့ ဂီတလွှမ်းတဲ့ window တစ်ခုလုံးကို ကျော်သွားတတ်လို့ ဒီအဆင့် လိုတယ်။
     ပြန်ထုတ်ပေးတာ: (ထပ်ထည့်တဲ့ စာတန်းအရေအတွက်, မှတ်ချက်စာသား)"""
     notes, added = [], 0
     base = os.path.splitext(audio_path)[0]
+
+    # Whisper က ဂီတပေါ်မှာ ဖန်တီးထုတ်တဲ့ အလကားစာတန်း (ဥပမာ prompt စာသားကို ပြန်ရေးတာ၊ ရှည်လျားတဲ့ ဆွဲဆန့်စာတန်း)
+    # က အချိန်ကို "ဖုံးထားတယ်" လို့ မှတ်ပြီး ပြန်ရှာတာကို တားနေတတ်လို့ အရင်ဖယ်မယ်
+    untrusted = [s for s in result.segments if not _trusted(s)]
+    if untrusted:
+        result.segments[:] = [s for s in result.segments if _trusted(s)]
+        notes.append(f"dropped {len(untrusted)} fake")
+        if dbg is not None:
+            dbg.append(f"[ပထမ pass က အလကားလို့ သတ်မှတ်ပြီး ဖယ်တဲ့ စာတန်း {len(untrusted)} ခု]")
+            for s in untrusted[:15]:
+                dbg.append(f"    {s.start:.1f}-{s.end:.1f}s '{s.text.strip()[:60]}'")
 
     # ---- နည်း (က): VAD နဲ့ စကားပြောအပိုင်းရှာ၊ စာတန်းမဖုံးတာကို ပြန်စစ် ----
     try:
@@ -357,13 +398,31 @@ def fill_missing(result, audio_path: str, total_dur: float):
             if not _slice_audio(audio_path, ca, cb - ca, piece):
                 continue
             try:
+                if dbg is not None:
+                    dbg.append(f"[chunk {a:.1f}-{b:.1f}s] Whisper ရလဒ်:")
                 sub = _transcribe_piece(piece)
-                n = _accept_piece_segments(result, sub, ca, a - 0.3, b + 0.7)
+                if not sub.segments and dbg is not None:
+                    dbg.append("    (Whisper က ဘာမှ မထုတ်ပေးပါ)")
+                n = _accept_piece_segments(result, sub, ca, a - 0.3, b + 0.7, dbg)
+                if n == 0:
+                    # မရရင် ဂီတကို demucs နဲ့ ဖယ်ပြီး တစ်ခါပြန်စမ်း
+                    try:
+                        if dbg is not None:
+                            dbg.append("    ↳ demucs နဲ့ ဂီတဖယ်ပြီး ပြန်စမ်းတယ်:")
+                        sub2 = _transcribe_piece(piece, denoise=True)
+                        if not sub2.segments and dbg is not None:
+                            dbg.append("    (Whisper က ဘာမှ မထုတ်ပေးပါ)")
+                        n = _accept_piece_segments(result, sub2, ca, a - 0.3, b + 0.7, dbg)
+                    except Exception as e2:
+                        if dbg is not None:
+                            dbg.append(f"    demucs retry error: {e2}")
                 added += n
                 if n:
                     notes.append(f"{a:.0f}-{b:.0f}s:+{n}")
             except Exception as e:
                 print(f"⚠️ {a:.1f}-{b:.1f}s ပြန်စစ်မရပါ: {e}")
+                if dbg is not None:
+                    dbg.append(f"    error: {e}")
             finally:
                 try:
                     os.remove(piece)
@@ -457,13 +516,22 @@ def transcribe_to_srt(file_path: str, srt_file: str, progress: dict) -> str:
 
     # စာတန်းမပါဘဲ ပျောက်နေတဲ့ စကားပြောအပိုင်းတွေကို ပြန်ရှာပြီး ထည့်ခြင်း
     added, fill_note = 0, ""
+    dbg = [f"main pass: {len(result.segments)} segments"] if DEBUG_FILL else None
     if GAP_FILL:
         try:
             total_dur = progress.get("total") or _audio_duration(audio_path)
-            added, fill_note = fill_missing(result, audio_path, total_dur)
+            added, fill_note = fill_missing(result, audio_path, total_dur, dbg)
         except Exception as e:
             fill_note = f"fill error: {e}"
             print("⚠️ fill မအောင်မြင်ပါ:", e)
+            if dbg is not None:
+                dbg.append(f"fill error: {e}")
+    if dbg is not None:
+        try:
+            with open(os.path.splitext(srt_file)[0] + "_debug.txt", "w", encoding="utf-8") as f:
+                f.write("\n".join(dbg))
+        except Exception:
+            pass
 
     # watermark / hallucination ဖယ်ထုတ်ခြင်း
     result.segments[:] = [s for s in result.segments if not is_junk(s.text)]
@@ -594,6 +662,9 @@ async def handle_media(c: Client, m: Message):
                 srt_file,
                 caption=f"✅ SRT ဖိုင်ကို အောင်မြင်စွာ ထုတ်လုပ်ပေးပြီးပါပြီ။\n🕒 စုစုပေါင်း ကြာချိန်: {total_time}\n🔧 {info}"
             )
+            dbg_file = os.path.splitext(srt_file)[0] + "_debug.txt"
+            if DEBUG_FILL and os.path.exists(dbg_file):
+                await m.reply_document(dbg_file, caption="🔍 debug (ပြဿနာရှိရင် ဒီဖိုင်ကိုပါ ပို့ပါ)")
         else:
             await m.reply_text("❌ SRT ဖိုင် ထုတ်လို့မရပါ။")
 
