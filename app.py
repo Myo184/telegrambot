@@ -45,7 +45,7 @@ print(f"💾 Model သိမ်းမယ့်နေရာ: {MODEL_DIR}")
 # 2. Bot Config
 API_ID = 39266853
 API_HASH = "5ce25081895cf0d95f08382e8a8a1ebc"
-BOT_TOKEN = "8462550170:AAEiJ998ntQNvUBTqfin82msFOrnveADyj8"
+BOT_TOKEN = "9299413636:AAHKHWmEITGRw8E9mAJSHdEVl-rWOby8ZoY"
 
 UPDATE_EVERY = 5  # Progress message ကို စက္ကန့်ဘယ်လောက်တစ်ခါ update လုပ်မလဲ
 
