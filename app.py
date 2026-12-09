@@ -87,6 +87,13 @@ BAD_PHRASES = (
     "感谢观看",
     "谢谢观看",
     "以下是普通话的对话",
+    "中文字幕提供",
+    "中文字幕",
+    "字幕提供",
+    "明镜与点点",
+    "点点栏目",
+    "订阅 转发",
+    "请不吝",
 )
 
 app = Client("accurate_srt_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
