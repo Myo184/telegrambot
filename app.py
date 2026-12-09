@@ -52,7 +52,7 @@ UPDATE_EVERY = 5  # Progress message ကို စက္ကန့်ဘယ်လ
 # ---------- စာတန်းထိုး အချိန်/အရှည် ချိန်ညှိရန် ----------
 MAX_CHARS = 16        # စာတန်းတစ်ကြောင်းမှာ အများဆုံး စာလုံးရေ (တရုတ်စာ) - ရှည်နေရင် လျှော့ပါ
 GAP_SPLIT = 0.5       # စကားရပ်ထားတဲ့ ကြားအချိန် (စက္ကန့်) ဒီထက်ကျော်ရင် စာတန်းခွဲမယ်
-MIN_DUR = 0.30        # ဒီထက်တိုတဲ့ စာတန်းကို ဖယ်မယ် (hallucination ဖြစ်တတ်)
+MIN_DUR = 0.20        # ဒီထက်တိုတဲ့ စာတန်းကို ဖယ်မယ် (hallucination ဖြစ်တတ်)
 SUB_OFFSET = 0.0      # စာတန်းတစ်ခုလုံး ရှေ့/နောက်ရွှေ့ရန် (စက္ကန့်)။
                       # စောပေါ်နေရင် အပေါင်း (+0.2)၊ နောက်ကျနေရင် အနှုတ် (-0.2)
 
@@ -246,7 +246,7 @@ def _covered(segs, a: float, b: float) -> float:
     return sum(max(0.0, min(b, s.end) - max(a, s.start)) for s in segs) / max(b - a, 1e-6)
 
 
-def _transcribe_piece(piece_path: str, denoise: bool = False):
+def _transcribe_piece(piece_path: str, denoise: bool = False, prompt="以下是普通话的对话。"):
     """အသံအပိုင်းတိုလေးကို no_speech စစ်ထုတ်မှုမပါဘဲ ပြန်စစ်မယ် (ဂီတပါလည်း မကျော်စေရန်)"""
     kwargs = dict(
         language='zh',
@@ -257,7 +257,7 @@ def _transcribe_piece(piece_path: str, denoise: bool = False):
         logprob_threshold=None,
         compression_ratio_threshold=2.4,
         condition_on_previous_text=False,
-        initial_prompt="以下是普通话的对话。",
+        initial_prompt=prompt,
         word_timestamps=True,
         vad=False,
         suppress_silence=False,
@@ -404,18 +404,22 @@ def fill_missing(result, audio_path: str, total_dur: float, dbg=None):
                 if not sub.segments and dbg is not None:
                     dbg.append("    (Whisper က ဘာမှ မထုတ်ပေးပါ)")
                 n = _accept_piece_segments(result, sub, ca, a - 0.3, b + 0.7, dbg)
-                if n == 0:
-                    # မရရင် ဂီတကို demucs နဲ့ ဖယ်ပြီး တစ်ခါပြန်စမ်း
+                # မရရင် (သို့) watermark အလကားစာပဲ ထွက်ရင် - prompt မပါ / demucs နဲ့ ဆက်စမ်း
+                for label, kw in (("prompt မပါဘဲ", dict(prompt=None)),
+                                  ("demucs + prompt မပါ", dict(denoise=True, prompt=None)),
+                                  ("demucs + prompt ပါ", dict(denoise=True))):
+                    if n:
+                        break
                     try:
                         if dbg is not None:
-                            dbg.append("    ↳ demucs နဲ့ ဂီတဖယ်ပြီး ပြန်စမ်းတယ်:")
-                        sub2 = _transcribe_piece(piece, denoise=True)
+                            dbg.append(f"    ↳ {label} ပြန်စမ်းတယ်:")
+                        sub2 = _transcribe_piece(piece, **kw)
                         if not sub2.segments and dbg is not None:
                             dbg.append("    (Whisper က ဘာမှ မထုတ်ပေးပါ)")
                         n = _accept_piece_segments(result, sub2, ca, a - 0.3, b + 0.7, dbg)
                     except Exception as e2:
                         if dbg is not None:
-                            dbg.append(f"    demucs retry error: {e2}")
+                            dbg.append(f"    retry error: {e2}")
                 added += n
                 if n:
                     notes.append(f"{a:.0f}-{b:.0f}s:+{n}")
