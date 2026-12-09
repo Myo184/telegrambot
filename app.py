@@ -21,6 +21,27 @@ from pyrogram.types import Message
 nest_asyncio.apply()
 
 
+# ---------- Google Drive မှာ Model တွေ သိမ်းခြင်း (နောက်တစ်ခါ ပြန်ဒေါင်းစရာမလို) ----------
+DRIVE_ROOT = "/content/drive/MyDrive"
+MODEL_DIR = os.path.join(DRIVE_ROOT, "ai_models")
+
+if not os.path.isdir(DRIVE_ROOT):
+    try:
+        from google.colab import drive
+        drive.mount("/content/drive")   # ပထမဆုံးအကြိမ် Google account ခွင့်ပြုချက် တောင်းပါလိမ့်မယ်
+    except Exception as e:
+        print("⚠️ Google Drive မချိတ်ဆက်နိုင်ပါ၊ local ထဲမှာပဲ သိမ်းပါမယ်:", e)
+
+if not os.path.isdir(DRIVE_ROOT):
+    MODEL_DIR = os.path.abspath("ai_models")      # Drive မရရင် ယာယီ folder
+
+WHISPER_DIR = os.path.join(MODEL_DIR, "whisper")
+os.makedirs(WHISPER_DIR, exist_ok=True)
+# Demucs / Silero VAD (torch.hub) ရဲ့ model တွေကိုလည်း Drive ထဲမှာ သိမ်းမယ်
+os.environ["TORCH_HOME"] = os.path.join(MODEL_DIR, "torch")
+print(f"💾 Model သိမ်းမယ့်နေရာ: {MODEL_DIR}")
+
+
 # 2. Bot Config
 API_ID = 39266853
 API_HASH = "5ce25081895cf0d95f08382e8a8a1ebc"
@@ -70,7 +91,7 @@ app = Client("accurate_srt_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT
 
 # 3. Large-v3 Model ကို စတင်ဖတ်ခြင်း
 print("⏳ AI Model (Large-v3) ကို Loading လုပ်နေပါတယ်။ ခေတ္တစောင့်ဆိုင်းပေးပါ...")
-model = stable_whisper.load_model('large-v3', device='cuda')
+model = stable_whisper.load_model('large-v3', device='cuda', download_root=WHISPER_DIR)
 print("✅ AI Model Ready ဖြစ်သွားပါပြီ။")
 
 
