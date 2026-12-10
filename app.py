@@ -616,25 +616,41 @@ async def start_command(c: Client, m: Message):
         "👋 မင်္ဂလာပါဗျာ။ ကျွန်တော်ကတော့ Video/Audio တွေကို စာတန်းထိုး (SRT) ဖိုင်အဖြစ် "
         "အလိုအလျောက် ပြောင်းလဲပေးမယ့် AI Bot ဖြစ်ပါတယ်။\n\n"
         "🎬 စာတန်းထိုးချင်တဲ့ ဗီဒီယို (Video)၊ အသံဖိုင် (Audio) သို့မဟုတ် Voice Message တွေကို "
-        "ကျွန်တော့်ဆီ ပို့ပေးလိုက်ရုံပါပဲဗျာ။"
+        "ကျွန်တော့်ဆီ ပို့ပေးလိုက်ရုံပါပဲဗျာ။\n\n"
+        "📚 ဖိုင်များစွာကို တစ်ပြိုင်နက် ကြိုပို့ထားနိုင်ပါတယ်၊ တစ်ခုပြီးတစ်ခု အလိုအလျောက် လုပ်ပေးပါမယ်။\n"
+        "/queue - တန်းစီထားတာ ကြည့်ရန်\n/clear - စောင့်နေတာ အားလုံး ပယ်ဖျက်ရန်"
     )
     await m.reply_text(welcome_text)
 
 
-# 5. မီဒီယာဖိုင်များ လက်ခံဆောင်ရွက်ပေးသည့်အပိုင်း
-@app.on_message((filters.video | filters.audio | filters.document | filters.voice) & filters.private)
-async def handle_media(c: Client, m: Message):
-    if m.document and m.document.file_name and m.document.file_name.lower().endswith(".srt"):
-        return
+# 5. Queue စနစ် - ဖိုင်များစွာ ကြိုပို့ထားနိုင်ပြီး တစ်ခုပြီးတစ်ခု အလိုအလျောက် လုပ်ဆောင်မယ်
+MAX_PARALLEL_DOWNLOADS = 8   # ဒေါင်းလုဒ်ကို တစ်ပြိုင်နက် ဘယ်နှစ်ဖိုင်အထိ ကြိုဆွဲမလဲ (GPU အလုပ်လုပ်နေစဉ်)
 
-    status = await m.reply_text("📥 ဖိုင်ကို လက်ခံရရှိပါပြီ။ ဒေါင်းလုဒ်ဆွဲနေပါတယ်...")
-    job_start = time.time()
+JOB_QUEUE = None             # asyncio.Queue (run_bot ထဲမှာ ဖန်တီးမယ်)
+DL_SEM = None                # တစ်ပြိုင်နက် ဒေါင်းလုဒ် ကန့်သတ်ချက်
+PENDING = []                 # စောင့်နေတဲ့ job များ (တန်းစီအစဉ်အတိုင်း)
+CURRENT = {"job": None}      # ယခု transcribe လုပ်နေတဲ့ job
 
-    work_dir = os.path.abspath(f"job_{m.chat.id}_{m.id}")
-    os.makedirs(work_dir, exist_ok=True)
-    srt_file = os.path.join(work_dir, get_srt_name(m))
 
-    # Download progress
+def queue_text(job) -> str:
+    ahead = (PENDING.index(job) if job in PENDING else 0) + (1 if CURRENT["job"] else 0)
+    return (
+        "✅ ဖိုင်ကို ဒေါင်းလုဒ်ဆွဲပြီးပါပြီ။\n"
+        f"⏳ တန်းစီစောင့်နေပါတယ် - ရှေ့မှာ {ahead} ဖိုင် ကျန်ပါသေးတယ်။\n"
+        "(ရောက်လာရင် အလိုအလျောက် စတင်ပေးပါမယ်)"
+    )
+
+
+async def refresh_positions():
+    """တန်းစီနေတဲ့ ဖိုင်တွေရဲ့ အမှတ်စဉ်ကို update လုပ်မယ် (flood မဖြစ်အောင် ပထမ ၁၀ ဖိုင်ပဲ)"""
+    for job in PENDING[:10]:
+        if job["dl_done"] and not job["cancelled"]:
+            await safe_edit(job["status"], queue_text(job))
+
+
+async def download_job(job):
+    """ဖိုင်ကို ကြိုဒေါင်းထားမယ် (GPU က တစ်ခြားဖိုင် လုပ်နေစဉ်မှာတောင် ဒေါင်းလို့ရ)"""
+    m, status = job["m"], job["status"]
     dl_state = {"last": 0.0}
 
     async def dl_progress(current, total):
@@ -645,22 +661,36 @@ async def handle_media(c: Client, m: Message):
         p = current / total if total else 0
         await safe_edit(
             status,
-            "📥 ဖိုင်ကို ဒေါင်းလုဒ်ဆွဲနေပါတယ်...\n\n"
+            f"📥 ဖိုင်ကို ဒေါင်းလုဒ်ဆွဲနေပါတယ်... ({job['name']})\n\n"
             f"{progress_bar(p)} {p * 100:.0f}%\n"
             f"📦 {current / 1048576:.1f} MB / {total / 1048576:.1f} MB"
         )
 
+    async with DL_SEM:
+        job["file_path"] = await m.download(file_name=job["work_dir"] + "/", progress=dl_progress)
+    job["dl_done"] = True
+
+    # ကိုယ့်အလှည့်မရောက်သေးရင် တန်းစီအခြေအနေ ပြမယ်
+    if CURRENT["job"] is not job and not job["cancelled"]:
+        await safe_edit(status, queue_text(job))
+
+
+async def process_job(job):
+    """ဖိုင်တစ်ခုကို SRT အဖြစ် ပြောင်းပြီး ပို့ပေးမယ်"""
+    m, status = job["m"], job["status"]
+    work_dir, srt_file = job["work_dir"], job["srt_file"]
     stop = asyncio.Event()
     updater = None
 
     try:
-        file_path = await m.download(file_name=work_dir + "/", progress=dl_progress)
+        await job["dl_task"]          # ဒေါင်းလုဒ် မပြီးသေးရင် ဒီမှာ စောင့်မယ်
+        file_path = job["file_path"]
+        job_start = time.time()
 
         await safe_edit(status, "⚙️ AI စနစ်က အသံတွေကို စာသားအဖြစ် ပြောင်းလဲနေပါပြီ...\n⏳ ပြီးဖို့ ကျန်ချိန်: တွက်ချက်နေဆဲ...")
 
         progress = {"done": 0.0, "total": 0.0}
-        tr_start = time.time()
-        updater = asyncio.create_task(show_transcribe_progress(status, progress, tr_start, stop))
+        updater = asyncio.create_task(show_transcribe_progress(status, progress, job_start, stop))
 
         info = await asyncio.to_thread(transcribe_to_srt, file_path, srt_file, progress)
 
@@ -671,16 +701,16 @@ async def handle_media(c: Client, m: Message):
             total_time = fmt_time(time.time() - job_start)
             await m.reply_document(
                 srt_file,
-                caption=f"✅ SRT ဖိုင်ကို အောင်မြင်စွာ ထုတ်လုပ်ပေးပြီးပါပြီ။\n🕒 စုစုပေါင်း ကြာချိန်: {total_time}\n🔧 {info}"
+                caption=f"✅ SRT ဖိုင်ကို အောင်မြင်စွာ ထုတ်လုပ်ပေးပြီးပါပြီ။\n🕒 ကြာချိန်: {total_time}\n🔧 {info}"
             )
             dbg_file = os.path.splitext(srt_file)[0] + "_debug.txt"
             if DEBUG_FILL and os.path.exists(dbg_file):
                 await m.reply_document(dbg_file, caption="🔍 debug (ပြဿနာရှိရင် ဒီဖိုင်ကိုပါ ပို့ပါ)")
         else:
-            await m.reply_text("❌ SRT ဖိုင် ထုတ်လို့မရပါ။")
+            await m.reply_text(f"❌ SRT ဖိုင် ထုတ်လို့မရပါ။ ({job['name']})")
 
     except Exception as e:
-        await m.reply_text(f"❌ ချို့ယွင်းချက်ရှိနေပါသည်- {str(e)}")
+        await m.reply_text(f"❌ ချို့ယွင်းချက်ရှိနေပါသည် ({job['name']})- {str(e)}")
     finally:
         stop.set()
         if updater and not updater.done():
@@ -692,9 +722,92 @@ async def handle_media(c: Client, m: Message):
             pass
 
 
-# 6. Main Loop (Colab ပေါ်မှာ ဆက်တိုက် Run နေစေရန်)
+async def queue_worker():
+    """Queue ထဲက ဖိုင်တွေကို တစ်ခုပြီးတစ်ခု အလိုအလျောက် လုပ်ဆောင်မယ်"""
+    while True:
+        job = await JOB_QUEUE.get()
+        try:
+            if job["cancelled"]:
+                continue
+            if job in PENDING:
+                PENDING.remove(job)
+            CURRENT["job"] = job
+            await refresh_positions()
+            await process_job(job)
+        except Exception as e:
+            print("⚠️ worker error:", e)
+        finally:
+            CURRENT["job"] = None
+            JOB_QUEUE.task_done()
+
+
+@app.on_message(filters.command("queue") & filters.private)
+async def queue_command(c: Client, m: Message):
+    mine = [j for j in PENDING if j["m"].chat.id == m.chat.id and not j["cancelled"]]
+    running = CURRENT["job"]
+    lines = []
+    if running and running["m"].chat.id == m.chat.id:
+        lines.append(f"⚙️ လုပ်ဆောင်နေဆဲ: {running['name']}")
+    for i, j in enumerate(mine, 1):
+        lines.append(f"{i}. {j['name']}")
+    await m.reply_text("\n".join(lines) if lines else "📭 တန်းစီထားတဲ့ ဖိုင် မရှိပါ။")
+
+
+@app.on_message(filters.command("clear") & filters.private)
+async def clear_command(c: Client, m: Message):
+    """စောင့်နေတဲ့ ဖိုင်အားလုံးကို ပယ်ဖျက်မယ် (လုပ်ဆောင်နေတဲ့ဖိုင်ကိုတော့ မထိပါ)"""
+    n = 0
+    for j in list(PENDING):
+        if j["m"].chat.id == m.chat.id:
+            j["cancelled"] = True
+            j["dl_task"].cancel()
+            PENDING.remove(j)
+            shutil.rmtree(j["work_dir"], ignore_errors=True)
+            try:
+                await j["status"].delete()
+            except Exception:
+                pass
+            n += 1
+    await m.reply_text(f"🗑️ တန်းစီစောင့်နေတဲ့ ဖိုင် {n} ခုကို ပယ်ဖျက်လိုက်ပါပြီ။")
+
+
+# 6. မီဒီယာဖိုင်များ လက်ခံခြင်း (လက်ခံတာနဲ့ Queue ထဲထည့်ပြီး ချက်ချင်း နောက်ဖိုင်ကို လက်ခံနိုင်မယ်)
+@app.on_message((filters.video | filters.audio | filters.document | filters.voice) & filters.private)
+async def handle_media(c: Client, m: Message):
+    if m.document and m.document.file_name and m.document.file_name.lower().endswith(".srt"):
+        return
+
+    status = await m.reply_text("📥 ဖိုင်ကို လက်ခံရရှိပါပြီ။ ဒေါင်းလုဒ်ဆွဲနေပါတယ်...")
+
+    work_dir = os.path.abspath(f"job_{m.chat.id}_{m.id}")
+    os.makedirs(work_dir, exist_ok=True)
+    srt_name = get_srt_name(m)
+
+    job = {
+        "m": m,
+        "status": status,
+        "work_dir": work_dir,
+        "srt_file": os.path.join(work_dir, srt_name),
+        "name": os.path.splitext(srt_name)[0],
+        "file_path": None,
+        "dl_done": False,
+        "cancelled": False,
+    }
+    job["dl_task"] = asyncio.create_task(download_job(job))
+    # ဒေါင်းလုဒ် error ဖြစ်ရင် warning မတက်စေရန် (error ကို process_job က ပြန်ပို့မယ်)
+    job["dl_task"].add_done_callback(lambda t: t.cancelled() or t.exception())
+
+    PENDING.append(job)
+    await JOB_QUEUE.put(job)
+
+
+# 7. Main Loop (Colab ပေါ်မှာ ဆက်တိုက် Run နေစေရန်)
 async def run_bot():
+    global JOB_QUEUE, DL_SEM
+    JOB_QUEUE = asyncio.Queue()
+    DL_SEM = asyncio.Semaphore(MAX_PARALLEL_DOWNLOADS)
     async with app:
+        asyncio.create_task(queue_worker())
         print("\n🚀🚀🚀 SRT BOT သည် အွန်လိုင်းပေါ်သို့ ရောက်ရှိသွားပါပြီ (Online ဖြစ်နေပါပြီ) 🚀🚀🚀")
         while True:
             await asyncio.sleep(1)
