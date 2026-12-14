@@ -56,6 +56,12 @@ MIN_DUR = 0.20        # ဒီထက်တိုတဲ့ စာတန်းက�
 SUB_OFFSET = 0.0      # စာတန်းတစ်ခုလုံး ရှေ့/နောက်ရွှေ့ရန် (စက္ကန့်)။
                       # စောပေါ်နေရင် အပေါင်း (+0.2)၊ နောက်ကျနေရင် အနှုတ် (-0.2)
 
+# --- စကားသံနဲ့ စာတန်း အချိန်ကိုက်ညှိခြင်း (VAD Snap) ---
+SNAP_TO_VAD = True        # Silero VAD နဲ့ တကယ်စကားပြောတဲ့အချိန်ကို ရှာပြီး စာတန်းရဲ့ စ/ဆုံး ကို ကပ်ပေးမယ်
+SNAP_MAX_SHIFT = 1.5      # စာတန်းစ/ဆုံး ကို အများဆုံး ဘယ်နှစ်စက္ကန့်အထိ ရွှေ့ခွင့်ပြုမလဲ
+SNAP_START_PAD = 0.08     # စကားမစခင် စာတန်းကို ဘယ်လောက်စောပြမလဲ (စက္ကန့်)
+SNAP_END_PAD = 0.15       # စကားဆုံးပြီး စာတန်းကို ဘယ်လောက်ကြာကြာ ထားမလဲ (စက္ကန့်)
+
 # --- စာတန်း အရှည်/စောပေါ်တာ ထိန်းချုပ်ရန် (အသစ်) ---
 MAX_WORD_DUR = 0.8        # စကားလုံးတစ်လုံး ဒီထက်ရှည်ရင် ဖြတ်မယ် (စက္ကန့်)
 SEC_PER_CHAR = 0.40       # စာလုံးတစ်လုံးကို စကားပြောချိန် အများဆုံး (စက္ကန့်)
@@ -506,6 +512,53 @@ def tidy_timing(result):
             a.end = max(a.start + 0.05, b.start - 0.02)
 
 
+def _speech_intervals(audio_path: str):
+    """စာတန်းကို အချိန်ကိုက်ဖို့ စကားပြောအပိုင်းတွေကို အသေးစိတ်ရှာမယ် (အပိုင်းတိုတွေ မဖြတ်ဘဲ)"""
+    global _vad_model
+    import wave
+    import numpy as np
+    import torch
+    from silero_vad import load_silero_vad, get_speech_timestamps
+    if _vad_model is None:
+        _vad_model = load_silero_vad()
+    with wave.open(audio_path) as w:
+        data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    ts = get_speech_timestamps(
+        torch.from_numpy(data), _vad_model,
+        threshold=0.4, sampling_rate=16000,
+        min_speech_duration_ms=120, min_silence_duration_ms=120,
+        speech_pad_ms=30, return_seconds=True,
+    )
+    return [(float(t["start"]), float(t["end"])) for t in ts]
+
+
+def snap_to_speech(result, audio_path: str) -> int:
+    """Whisper က စာတန်းကို စကားမစခင် စောပြတာ / စကားဆုံးပြီးမှ ကြာကြာထားတာကို VAD နဲ့ ပြင်ပေးမယ်"""
+    try:
+        iv = _speech_intervals(audio_path)
+    except Exception as e:
+        print("⚠️ VAD snap မရပါ:", e)
+        return 0
+    if not iv:
+        return 0
+    changed = 0
+    for s in result.segments:
+        ov = [(a, b) for a, b in iv if b > s.start and a < s.end]
+        if not ov:
+            continue
+        first_a, last_b = ov[0][0], ov[-1][1]
+        ns, ne = s.start, s.end
+        if first_a > s.start and first_a - s.start <= SNAP_MAX_SHIFT:
+            ns = first_a - SNAP_START_PAD
+        if last_b < s.end and s.end - last_b <= SNAP_MAX_SHIFT:
+            ne = last_b + SNAP_END_PAD
+        ns, ne = max(ns, s.start), min(ne, s.end)
+        if (ns != s.start or ne != s.end) and (ne - ns) >= MIN_DUR:
+            s.start, s.end = round(ns, 3), round(ne, 3)
+            changed += 1
+    return changed
+
+
 def transcribe_to_srt(file_path: str, srt_file: str, progress: dict) -> str:
     def on_progress(seek, total):
         progress["done"] = float(seek)
@@ -555,6 +608,9 @@ def transcribe_to_srt(file_path: str, srt_file: str, progress: dict) -> str:
     # --- အချိန်ပြင်ဆင်ခြင်း ---
     tidy_timing(result)
 
+    # စကားပြောတဲ့ အချိန်အမှန်နဲ့ စာတန်းစ/ဆုံး ကို ကပ်ပေးခြင်း
+    snapped = snap_to_speech(result, audio_path) if SNAP_TO_VAD else 0
+
     # မလိုအပ်တာတွေ ဖယ်ခြင်း: တိုလွန်းတာ၊ အချည်းနှီးစာသား၊ ထပ်နေတာ
     cleaned, prev_text = [], None
     for s in result.segments:
@@ -573,7 +629,7 @@ def transcribe_to_srt(file_path: str, srt_file: str, progress: dict) -> str:
 
     result.to_srt_vtt(srt_file, word_level=False)
     shift_srt(srt_file, SUB_OFFSET)
-    return f"{mode}, {len(cleaned)} lines, +{added} recovered | {fill_note}"
+    return f"{mode}, {len(cleaned)} lines, +{added} recovered, {snapped} synced | {fill_note}"
 
 
 async def show_transcribe_progress(status: Message, progress: dict, start: float, stop: asyncio.Event):
@@ -624,7 +680,7 @@ async def start_command(c: Client, m: Message):
 
 
 # 5. Queue စနစ် - ဖိုင်များစွာ ကြိုပို့ထားနိုင်ပြီး တစ်ခုပြီးတစ်ခု အလိုအလျောက် လုပ်ဆောင်မယ်
-MAX_PARALLEL_DOWNLOADS = 8   # ဒေါင်းလုဒ်ကို တစ်ပြိုင်နက် ဘယ်နှစ်ဖိုင်အထိ ကြိုဆွဲမလဲ (GPU အလုပ်လုပ်နေစဉ်)
+MAX_PARALLEL_DOWNLOADS = 2   # ဒေါင်းလုဒ်ကို တစ်ပြိုင်နက် ဘယ်နှစ်ဖိုင်အထိ ကြိုဆွဲမလဲ (GPU အလုပ်လုပ်နေစဉ်)
 
 JOB_QUEUE = None             # asyncio.Queue (run_bot ထဲမှာ ဖန်တီးမယ်)
 DL_SEM = None                # တစ်ပြိုင်နက် ဒေါင်းလုဒ် ကန့်သတ်ချက်
